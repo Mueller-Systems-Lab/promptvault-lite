@@ -108,6 +108,12 @@ PromptVault Lite erkennt automatisch verfügbare TTS-Provider:
 
 Die Kurzbeschreibung bleibt auch ohne TTS-Provider sichtbar — nur die Audioausgabe ist dann deaktiviert.
 
+### Lokaler Neural-TTS-Provider
+
+In der Tauri-Desktop-App wird zuerst ein lokal eingerichtetes Piper-Modell verwendet. Piper wird nicht automatisch heruntergeladen. Lege die aus der Installationsdokumentation bekannte, lizenzierte Modell-Datei im App-Datenverzeichnis unter `tts/piper/de_DE-thorsten-high.onnx` ab. Ohne Modell bleibt die Kurzbeschreibung nutzbar und die Anwendung fällt auf `spd-say`, `espeak-ng` oder Web Speech zurück.
+
+Die TTS-Ausgabe erfolgt ausschliesslich lokal. Der vollstaendige Prompt wird nie vorgelesen; die sichere Kurzbeschreibung wird vor jeder Ausgabe erneut begrenzt und sanitisiert.
+
 ## Direktanalyse — Prompt ohne Datei analysieren
 
 Die Direktanalyse erlaubt es, einen Prompt-Text einzufügen und sofort zu analysieren, ohne eine Datei im Vault anzulegen.

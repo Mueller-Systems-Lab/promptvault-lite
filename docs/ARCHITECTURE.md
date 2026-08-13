@@ -109,6 +109,7 @@ flowchart LR
 - `src/components/details/PromptAudioSummary.tsx`
 - `src/lib/promptAudioSummary.ts` — KI-lesbare Textzusammenfassung
 - `src/lib/localTts.ts` — lokale TTS via Web Speech API
+- `src-tauri/src/commands/tts.rs` — kontrollierte native Provider-Grenze für Piper, Speech Dispatcher und eSpeak NG
 - Zeigt Textzusammenfassung immer an, optionale Audioausgabe
 - Blockiert Audioausgabe bei PII/Secret-Inhalten
 

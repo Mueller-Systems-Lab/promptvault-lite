@@ -4,6 +4,14 @@
 
 Issue [#200](https://github.com/xxammaxx/promptvault-lite/issues/200) — Audio-Kurzbeschreibung
 
+## Superseding implementation note
+
+The follow-up native adapter is now implemented in `src-tauri/src/commands/tts.rs`.
+Native playback uses fixed executable names and argument arrays through Tauri IPC;
+the frontend does not invoke the shell plugin with prompt data. Piper is selected
+only when both the executable and the manually installed local model are present.
+See `LOCAL_NEURAL_TTS_RUN_REPORT.md` for the current runtime evidence and gaps.
+
 ## Audit Date
 
 2026-07-05

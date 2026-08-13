@@ -1,19 +1,8 @@
 // =============================================================================
-// PromptVault Lite — Lokale TTS-Erkennung und Sprachausgabe (Issue #200)
+// PromptVault Lite — Lokale TTS-Erkennung und Sprachausgabe
 // =============================================================================
-//
-// Locale-only text-to-speech for Linux desktop environments.
-// No cloud TTS. No HTTP calls. No external audio APIs.
-// Uses Web Speech API as the primary in-browser TTS layer.
-//
-// For native Linux TTS (piper, spd-say, espeak-ng), this module provides
-// a detection layer. Native execution would require a Tauri command;
-// that is marked as a follow-up (issue #200-native-tts).
-// =============================================================================
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
+// Native providers are called only through controlled Tauri commands. Prompt
+// text is passed as data, never interpolated into a shell command.
 
 export type LocalTtsProvider =
   | "piper"
@@ -26,6 +15,7 @@ export interface LocalTtsStatus {
   available: boolean;
   provider: LocalTtsProvider;
   message?: string;
+  neural?: boolean;
 }
 
 export interface SpeakOptions {
@@ -34,249 +24,264 @@ export interface SpeakOptions {
   rate?: number;
 }
 
-// Maximum text length for TTS to prevent resource exhaustion
+interface NativeTtsStatus {
+  available: boolean;
+  provider: LocalTtsProvider;
+  neural: boolean;
+  model_installed: boolean;
+  message: string;
+}
+
 const MAX_TTS_TEXT_LENGTH = 600;
 
-// ---------------------------------------------------------------------------
-// Provider Detection
-// ---------------------------------------------------------------------------
+let activeAudio: HTMLAudioElement | null = null;
+let activeAudioUrl: string | null = null;
+let isCurrentlySpeaking = false;
 
-/**
- * Check if a Linux command is available on the system.
- * Only works in Tauri context with shell access.
- * Returns false if running in browser-only context.
- */
-async function isCommandAvailable(command: string): Promise<boolean> {
-  // In browser-only context (e.g., dev mode without Tauri), we cannot
-  // check for native commands. We return false gracefully.
-  if (typeof window === "undefined") return false;
+function isTauriContext(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+}
 
-  // Check for Tauri shell plugin availability
-  const isTauri = "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
-
-  if (!isTauri) return false;
-
+async function detectNativeTts(): Promise<NativeTtsStatus | null> {
+  if (!isTauriContext()) return null;
   try {
-    const { Command } = await import("@tauri-apps/plugin-shell");
-    const result = await Command.create("which", [command]).execute();
-    return result.code === 0;
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<NativeTtsStatus>("detect_local_tts");
   } catch {
-    // Command plugin not available or command not found
-    return false;
+    return null;
   }
 }
 
-/**
- * Check if the Web Speech API is available and has at least one
- * German voice installed.
- */
+async function invokeNativeStop(): Promise<void> {
+  if (!isTauriContext()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("stop_local_tts");
+  } catch {
+    // Older Tauri builds remain usable with Web Speech.
+  }
+}
+
+function releaseActiveAudio(): void {
+  if (activeAudio) {
+    activeAudio.pause();
+    activeAudio.currentTime = 0;
+    activeAudio.onended = null;
+    activeAudio.onerror = null;
+    activeAudio = null;
+  }
+  if (activeAudioUrl) {
+    URL.revokeObjectURL(activeAudioUrl);
+    activeAudioUrl = null;
+  }
+}
+
+function playPiperAudio(bytes: number[]): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+  if (typeof Audio === "undefined" || typeof URL === "undefined") {
+    return Promise.reject(
+      new Error("Lokale Audiowiedergabe ist nicht verfügbar."),
+    );
+  }
+
+  releaseActiveAudio();
+  const audio = new Audio();
+  const blob = new Blob([Uint8Array.from(bytes)], { type: "audio/wav" });
+  const url = URL.createObjectURL(blob);
+  activeAudio = audio;
+  activeAudioUrl = url;
+  audio.src = url;
+
+  return new Promise<void>((resolve, reject) => {
+    audio.onended = () => {
+      releaseActiveAudio();
+      isCurrentlySpeaking = false;
+      resolve();
+    };
+    audio.onerror = () => {
+      releaseActiveAudio();
+      isCurrentlySpeaking = false;
+      reject(new Error("Die lokale Audiodatei konnte nicht abgespielt werden."));
+    };
+    void audio.play().catch((error: unknown) => {
+      releaseActiveAudio();
+      isCurrentlySpeaking = false;
+      reject(error instanceof Error ? error : new Error(String(error)));
+    });
+  });
+}
+
 function isWebSpeechAvailable(): boolean {
   if (typeof window === "undefined") return false;
   const synth = window.speechSynthesis;
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
   if (!synth) return false;
-
   try {
-    const voices = synth.getVoices();
-    return voices.some(
-      (v) => v.lang.startsWith("de") || v.lang.startsWith("en"),
-    );
+    return synth
+      .getVoices()
+      .some((voice) => voice.lang.startsWith("de") || voice.lang.startsWith("en"));
   } catch {
     return false;
   }
 }
 
-/**
- * Detect available local TTS providers.
- *
- * Priority order:
- * 1. Web Speech API (browser-based, always available if voices installed)
- * 2. piper (native Linux TTS)
- * 3. spd-say (speech-dispatcher)
- * 4. espeak-ng (fallback)
- */
+/** Detects the best available local provider without downloading anything. */
 export async function detectLocalTts(): Promise<LocalTtsStatus> {
-  // --- Check Web Speech API (primary for browser context) ---
+  const nativeStatus = await detectNativeTts();
+  if (nativeStatus?.available) {
+    return {
+      available: true,
+      provider: nativeStatus.provider,
+      neural: nativeStatus.neural,
+      message: nativeStatus.message,
+    };
+  }
+
   if (isWebSpeechAvailable()) {
     return {
       available: true,
       provider: "web_speech",
+      neural: false,
       message: "Web Speech API verfügbar.",
     };
   }
 
-  // --- Check native providers (Tauri context only) ---
-  const [piperAvailable, spdSayAvailable, espeakNgAvailable] =
-    await Promise.all([
-      isCommandAvailable("piper"),
-      isCommandAvailable("spd-say"),
-      isCommandAvailable("espeak-ng"),
-    ]);
-
-  if (piperAvailable) {
-    return {
-      available: true,
-      provider: "piper",
-      message: "Piper TTS verfügbar (native).",
-    };
-  }
-
-  if (spdSayAvailable) {
-    return {
-      available: true,
-      provider: "speech_dispatcher",
-      message: "Speech Dispatcher (spd-say) verfügbar.",
-    };
-  }
-
-  if (espeakNgAvailable) {
-    return {
-      available: true,
-      provider: "espeak_ng",
-      message: "eSpeak NG verfügbar (Fallback).",
-    };
-  }
-
-  // --- No provider found ---
   return {
     available: false,
     provider: "none",
+    neural: false,
     message:
-      "Kein TTS-Provider verfügbar. Installieren Sie spd-say (sudo apt install speech-dispatcher) für lokale Sprachausgabe.",
+      nativeStatus?.message ??
+      "Kein lokaler TTS-Provider verfügbar. Die Kurzbeschreibung bleibt sichtbar.",
   };
 }
 
-/**
- * Synchronous check for Web Speech API availability.
- * Used for quick rendering checks without async overhead.
- */
 export function isSpeechSupported(): boolean {
   return isWebSpeechAvailable();
 }
 
-// ---------------------------------------------------------------------------
-// Speech Control
-// ---------------------------------------------------------------------------
-
-let isCurrentlySpeaking = false;
-
-/**
- * Speak text using the Web Speech API.
- * Stops any currently playing speech before starting.
- *
- * @param text - The text to speak (already sanitized)
- * @param options - Optional speech options
- * @returns Promise that resolves when speech is complete or rejects on error
- */
+/** Speak sanitized short text through the selected local provider. */
 export async function speakLocalText(
   text: string,
   options?: SpeakOptions,
 ): Promise<void> {
-  // Stop any current speech first
   await stopLocalSpeech();
 
-  // Safety: truncate long text
+  const { sanitizeForAudio } = await import("@/lib/promptAudioSummary");
+  const sanitized = sanitizeForAudio(text);
   const safeText =
-    text.length > MAX_TTS_TEXT_LENGTH
-      ? text.slice(0, MAX_TTS_TEXT_LENGTH - 3) + "..."
-      : text;
+    sanitized.length > MAX_TTS_TEXT_LENGTH || text.length > MAX_TTS_TEXT_LENGTH
+      ? sanitized.slice(0, MAX_TTS_TEXT_LENGTH - 3) + "..."
+      : sanitized;
+  if (!safeText.trim()) return;
 
-  if (safeText.trim().length === 0) {
-    return;
+  const nativeStatus = await detectNativeTts();
+  if (nativeStatus?.available && isTauriContext()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      isCurrentlySpeaking = true;
+      if (nativeStatus.provider === "piper") {
+        const bytes = await invoke<number[]>("synthesize_piper", {
+          text: safeText,
+        });
+        await playPiperAudio(bytes);
+        return;
+      }
+      if (
+        nativeStatus.provider === "speech_dispatcher" ||
+        nativeStatus.provider === "espeak_ng"
+      ) {
+        await invoke("speak_system_tts", {
+          provider: nativeStatus.provider,
+          text: safeText,
+        });
+        isCurrentlySpeaking = false;
+        return;
+      }
+    } catch (error) {
+      isCurrentlySpeaking = false;
+      if (error instanceof Error && error.message.includes("gestoppt")) {
+        return;
+      }
+      if (nativeStatus.provider === "piper") {
+        for (const fallbackProvider of ["speech_dispatcher", "espeak_ng"] as const) {
+          try {
+            await invoke("speak_system_tts", {
+              provider: fallbackProvider,
+              text: safeText,
+            });
+            return;
+          } catch {
+            // Try the next local provider before falling back to Web Speech.
+          }
+        }
+      }
+      // A native provider failure must not remove the browser fallback.
+      if (!isWebSpeechAvailable()) {
+        throw error instanceof Error ? error : new Error(String(error));
+      }
+    }
   }
 
-  // Check Web Speech API availability
+  // Web Speech remains the browser and native-runtime fallback.
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-  if (typeof window === "undefined" || !window.speechSynthesis) {
-    console.warn("Web Speech API nicht verfügbar.");
-    return;
-  }
+  if (typeof window === "undefined" || !window.speechSynthesis) return;
 
-  return new Promise<void>((resolve, reject) => {
+  await new Promise<void>((resolve, reject) => {
     try {
       const synth = window.speechSynthesis;
       const utterance = new SpeechSynthesisUtterance(safeText);
       utterance.lang = options?.language ?? "de-DE";
       utterance.rate = options?.rate ?? 0.9;
-
-      // Try to find a German voice
       const voices = synth.getVoices();
-      const germanVoice = voices.find((v) => v.lang.startsWith("de"));
-      if (germanVoice) {
-        utterance.voice = germanVoice;
-      } else {
-        // Fallback: any English voice is better than the default
-        const englishVoice = voices.find((v) => v.lang.startsWith("en"));
-        if (englishVoice) {
-          utterance.voice = englishVoice;
-        }
-      }
-
+      utterance.voice =
+        voices.find((voice) => voice.lang.startsWith("de")) ??
+        voices.find((voice) => voice.lang.startsWith("en")) ??
+        null;
       utterance.onstart = () => {
         isCurrentlySpeaking = true;
       };
-
       utterance.onend = () => {
         isCurrentlySpeaking = false;
         resolve();
       };
-
       utterance.onerror = (event) => {
         isCurrentlySpeaking = false;
-        // "canceled" is not a real error — it's from stop()
         if (event.error === "canceled" || event.error === "interrupted") {
           resolve();
         } else {
-          console.error("TTS-Fehler:", event.error);
           reject(new Error(event.error));
         }
       };
-
       synth.speak(utterance);
-    } catch (err) {
+    } catch (error) {
       isCurrentlySpeaking = false;
-      reject(err instanceof Error ? err : new Error(String(err)));
+      reject(error instanceof Error ? error : new Error(String(error)));
     }
   });
 }
 
-/**
- * Stop any currently playing speech immediately.
- * Safe to call even if nothing is playing.
- */
+/** Stop browser audio and any active native TTS process. */
 export async function stopLocalSpeech(): Promise<void> {
+  releaseActiveAudio();
+  await invokeNativeStop();
+
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-  if (typeof window === "undefined" || !window.speechSynthesis) {
-    return;
+  if (typeof window !== "undefined" && window.speechSynthesis) {
+    const synth = window.speechSynthesis;
+    if (synth.speaking || synth.pending) synth.cancel();
   }
-
-  const synth = window.speechSynthesis;
-
-  if (synth.speaking || synth.pending) {
-    synth.cancel();
-  }
-
   isCurrentlySpeaking = false;
-
-  // Wait briefly for the cancel to take effect
-  // speechSynthesis.cancel() is synchronous but the browser
-  // needs a tick to process the cancel event
-  await new Promise<void>((resolve) => {
-    setTimeout(resolve, 50);
-  });
+  await new Promise<void>((resolve) => setTimeout(resolve, 50));
 }
 
-/**
- * Check if speech is currently playing.
- */
 export function isSpeaking(): boolean {
   return isCurrentlySpeaking;
 }
 
-/**
- * Returns the current speaking state for React components.
- * Use this in event handlers for state updates.
- */
 export function getIsSpeaking(): boolean {
   return isCurrentlySpeaking;
 }
